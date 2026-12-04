@@ -74,18 +74,20 @@ Open `http://localhost:3000` in your browser.
 
 ```text
 ├── api/
-│   ├── index.js          # HTTP server, REST endpoints & coupon validator
-│   ├── db.js             # JSON persistence engine with INR products
-│   ├── auth.js           # Salted PBKDF2 password hashing & token auth
+│   ├── index.js          # HTTP server, REST endpoints, cart API & coupon validator
+│   ├── db.js             # MongoDB Atlas persistence engine (+ local JSON fallback)
+│   ├── auth.js           # Salted PBKDF2 password hashing & JWT token auth
 │   └── mailer.js         # Email dispatcher with HTML receipt templates
+├── docs/
+│   └── DATABASE_SCHEMA.md # MongoDB collections, ER diagram & SQL reference
 ├── data/
-│   └── store.json        # Persistent store database
+│   └── store.json        # Local fallback store database (when MONGODB_URI is unset)
 ├── public/
 │   ├── index.html        # Responsive single-page application
 │   ├── css/
 │   │   └── style.css     # Tailwind CSS styles & animations
 │   └── js/
-│       └── app.js        # Frontend application logic, coupons & modals
+│       └── app.js        # Frontend application logic, cart sync, coupons & modals
 ├── start-online.bat      # Independent background launcher with Cloudflare tunnel
 ├── stop-online.bat       # Process terminator for launcher
 ├── run.bat               # Windows local launcher
@@ -96,9 +98,11 @@ Open `http://localhost:3000` in your browser.
 
 ---
 
-## 🌐 Deploy to Vercel
+## 🌐 Deploy to Vercel with MongoDB Atlas
 
 1. Push this repository to GitHub.
-2. Log in to [Vercel](https://vercel.com) and click **"Add New..." → "Project"**.
-3. Select your GitHub repository.
-4. Keep the default settings and click **"Deploy"**.
+2. Create a free MongoDB Atlas cluster (allow network access `0.0.0.0/0` for Vercel) and copy your `MONGODB_URI` connection string. See [docs/DATABASE_SCHEMA.md](docs/DATABASE_SCHEMA.md) for full schema, ER diagram, and setup instructions.
+3. Log in to [Vercel](https://vercel.com) and click **"Add New..." → "Project"**.
+4. Select your GitHub repository.
+5. Under **Environment Variables**, add `MONGODB_URI`, `MONGODB_DB_NAME` (`novamart`), and `JWT_SECRET`.
+6. Click **"Deploy"** and verify `/api/health` returns `"mode": "mongodb"`.

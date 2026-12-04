@@ -116,6 +116,32 @@ function serveStatic(req, res, pathname) {
   });
 }
 
+async function hydrateCartItems(rawItems) {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) return [];
+  const products = await db.getProducts();
+  const productMap = new Map(products.map(p => [p.id, p]));
+  const merged = new Map();
+
+  for (const item of rawItems) {
+    if (!item || !item.productId) continue;
+    const prod = productMap.get(item.productId);
+    if (!prod || prod.stock <= 0) continue;
+    const reqQty = parseInt(item.quantity, 10);
+    if (!Number.isInteger(reqQty) || reqQty <= 0) continue;
+    const prevQty = merged.get(prod.id)?.quantity || 0;
+    const clampedQty = Math.min(prod.stock, prevQty + reqQty);
+    merged.set(prod.id, {
+      productId: prod.id,
+      name: prod.name,
+      price: prod.price,
+      image: prod.image,
+      quantity: clampedQty,
+      stock: prod.stock
+    });
+  }
+  return Array.from(merged.values());
+}
+
 // Master Handler for Vercel Serverless Function & Local HTTP Server
 export default async function handler(req, res) {
   const proto = req.headers['x-forwarded-proto'] || 'http';
@@ -139,11 +165,17 @@ export default async function handler(req, res) {
   // --- API ROUTES ---
   if (pathname.startsWith('/api/') || pathname === '/api') {
     try {
-      const user = authenticate(req);
+      // Health & Database Connection Status
+      if ((pathname === '/api/health' || pathname === '/api/db/status') && method === 'GET') {
+        const status = await db.getStatus();
+        return sendJson(res, 200, { ok: true, ...status });
+      }
+
+      const user = await authenticate(req);
 
       // Public Store Settings (Registration toggle & approval mode)
       if (pathname === '/api/settings/public' && method === 'GET') {
-        return sendJson(res, 200, { settings: db.getSettings() });
+        return sendJson(res, 200, { settings: await db.getSettings() });
       }
 
       // Admin Update Store Settings
@@ -157,13 +189,13 @@ export default async function handler(req, res) {
         if (typeof body.requireAdminApproval === 'boolean') {
           updates.requireAdminApproval = body.requireAdminApproval;
         }
-        const settings = db.updateSettings(updates);
+        const settings = await db.updateSettings(updates);
         return sendJson(res, 200, { success: true, message: 'Registration settings updated.', settings });
       }
 
       // Register Customer
       if (pathname === '/api/auth/register' && method === 'POST') {
-        const settings = db.getSettings();
+        const settings = await db.getSettings();
         if (!settings.allowPublicRegistration) {
           return sendError(res, 403, 'New user registration is currently disabled by the administrator.');
         }
@@ -175,7 +207,7 @@ export default async function handler(req, res) {
           return sendError(res, 400, 'Name, email, and password are required');
         }
 
-        const existing = db.getUserByEmail(email);
+        const existing = await db.getUserByEmail(email);
         if (existing) {
           return sendError(res, 409, 'An account with this email already exists.');
         }
@@ -200,7 +232,7 @@ export default async function handler(req, res) {
           createdAt: new Date().toISOString()
         };
 
-        db.addUser(newUser);
+        await db.addUser(newUser);
         if (autoApprove) {
           await sendAccountApprovedEmail(newUser, baseUrl);
           const token = generateToken(newUser);
@@ -248,7 +280,7 @@ export default async function handler(req, res) {
           return sendError(res, 400, 'Email and password are required');
         }
 
-        const foundUser = db.getUserByEmail(email);
+        const foundUser = await db.getUserByEmail(email);
         if (!foundUser || !verifyPassword(password, foundUser.salt, foundUser.passwordHash)) {
           return sendError(res, 401, 'Invalid email or password.');
         }
@@ -311,10 +343,10 @@ export default async function handler(req, res) {
         const token = reqUrl.searchParams.get('token');
         if (!token) return sendError(res, 400, 'Token is required');
 
-        const targetUser = db.getUserByToken(token);
+        const targetUser = await db.getUserByToken(token);
         if (!targetUser) return sendError(res, 404, 'Invalid or expired verification link.');
 
-        const updated = db.updateUser(targetUser.id, {
+        const updated = await db.updateUser(targetUser.id, {
           status: 'approved',
           verifiedAt: new Date().toISOString(),
           verificationToken: null
@@ -335,7 +367,7 @@ export default async function handler(req, res) {
         }
         const body = await parseBody(req);
         const { email } = body;
-        const target = db.getUserByEmail(email || 'admin@store.com');
+        const target = await db.getUserByEmail(email || 'admin@store.com');
         if (!target) return sendError(res, 404, 'User not found');
 
         const token = generateToken(target);
@@ -346,16 +378,108 @@ export default async function handler(req, res) {
         });
       }
 
+      // SHOPPING CART PERSISTENCE (MongoDB `carts` collection per customer)
+      if (pathname === '/api/cart' && method === 'GET') {
+        if (!user) return sendError(res, 401, 'Please sign in to access your saved cart');
+        const cart = await db.getCart(user.id);
+        const items = await hydrateCartItems(cart.items);
+        return sendJson(res, 200, {
+          cart: { userId: user.id, items, updatedAt: cart.updatedAt }
+        });
+      }
+
+      if (pathname === '/api/cart' && method === 'PUT') {
+        if (!user) return sendError(res, 401, 'Please sign in to save your cart');
+        const body = await parseBody(req);
+        const items = await hydrateCartItems(body.items);
+        const saved = await db.saveCart(user.id, items);
+        return sendJson(res, 200, { success: true, cart: saved });
+      }
+
+      if (pathname === '/api/cart' && method === 'DELETE') {
+        if (!user) return sendError(res, 401, 'Unauthorized');
+        const cleared = await db.clearCart(user.id);
+        return sendJson(res, 200, { success: true, cart: cleared });
+      }
+
+      if (pathname === '/api/cart/items' && method === 'POST') {
+        if (!user) return sendError(res, 401, 'Please sign in to add items to your saved cart');
+        const body = await parseBody(req);
+        const productId = body.productId;
+        const qty = parseInt(body.quantity ?? 1, 10);
+        if (!productId || !Number.isInteger(qty) || qty < 1) {
+          return sendError(res, 400, 'Valid productId and quantity are required');
+        }
+        const prod = await db.getProductById(productId);
+        if (!prod) return sendError(res, 404, 'Product not found');
+        if (prod.stock <= 0) return sendError(res, 400, 'This product is out of stock');
+
+        const cart = await db.getCart(user.id);
+        const existing = (cart.items || []).find(i => i.productId === productId);
+        const nextQty = (existing ? existing.quantity : 0) + qty;
+        if (nextQty > prod.stock) {
+          return sendError(res, 400, `Cannot add more. Maximum available stock is ${prod.stock}.`);
+        }
+
+        const nextRaw = [
+          ...(cart.items || []).filter(i => i.productId !== productId),
+          { productId, quantity: nextQty }
+        ];
+        const items = await hydrateCartItems(nextRaw);
+        const saved = await db.saveCart(user.id, items);
+        return sendJson(res, 200, { success: true, cart: saved });
+      }
+
+      if (pathname.match(/^\/api\/cart\/items\/([^/]+)$/) && method === 'PATCH') {
+        if (!user) return sendError(res, 401, 'Unauthorized');
+        const productId = pathname.split('/')[4];
+        const body = await parseBody(req);
+        const quantity = parseInt(body.quantity, 10);
+        if (!Number.isInteger(quantity)) {
+          return sendError(res, 400, 'Valid integer quantity is required');
+        }
+
+        const cart = await db.getCart(user.id);
+        let nextRaw = (cart.items || []).filter(i => i.productId !== productId);
+        if (quantity > 0) {
+          const prod = await db.getProductById(productId);
+          if (!prod) return sendError(res, 404, 'Product not found');
+          if (quantity > prod.stock) {
+            return sendError(res, 400, `Only ${prod.stock} items in stock.`);
+          }
+          nextRaw.push({ productId, quantity });
+        }
+        const items = await hydrateCartItems(nextRaw);
+        const saved = await db.saveCart(user.id, items);
+        return sendJson(res, 200, { success: true, cart: saved });
+      }
+
+      if (pathname.match(/^\/api\/cart\/items\/([^/]+)$/) && method === 'DELETE') {
+        if (!user) return sendError(res, 401, 'Unauthorized');
+        const productId = pathname.split('/')[4];
+        const cart = await db.getCart(user.id);
+        const nextRaw = (cart.items || []).filter(i => i.productId !== productId);
+        const items = await hydrateCartItems(nextRaw);
+        const saved = await db.saveCart(user.id, items);
+        return sendJson(res, 200, { success: true, cart: saved });
+      }
+
       // ADMIN: Users, Customers & Manual Approvals
       if (pathname === '/api/admin/customers' && method === 'GET') {
         if (!user || user.role !== 'admin') return sendError(res, 403, 'Admin access required');
 
-        const allUsers = db.getUsers();
-        const orders = db.getOrders();
+        const [allUsers, orders, carts] = await Promise.all([
+          db.getUsers(),
+          db.getOrders(),
+          db.getAllCarts()
+        ]);
+        const cartMap = new Map(carts.map(c => [c.userId, c.items || []]));
 
         const enriched = allUsers.map(u => {
           const userOrders = orders.filter(o => o.customerId === u.id);
           const totalSpent = userOrders.reduce((sum, o) => sum + (o.paymentStatus === 'completed' ? o.totalAmount : 0), 0);
+          const cartItems = cartMap.get(u.id) || [];
+          const cartItemCount = cartItems.reduce((sum, i) => sum + (i.quantity || 0), 0);
           return {
             id: u.id,
             name: u.name,
@@ -368,11 +492,13 @@ export default async function handler(req, res) {
             rejectionReason: u.rejectionReason,
             createdAt: u.createdAt,
             orderCount: userOrders.length,
-            totalSpent: parseFloat(totalSpent.toFixed(2))
+            totalSpent: parseFloat(totalSpent.toFixed(2)),
+            cartItemCount,
+            cartItems
           };
         });
 
-        return sendJson(res, 200, { customers: enriched, settings: db.getSettings() });
+        return sendJson(res, 200, { customers: enriched, settings: await db.getSettings() });
       }
 
       // Admin Registers / Creates a New User Directly
@@ -385,7 +511,7 @@ export default async function handler(req, res) {
           return sendError(res, 400, 'Name, email, and password are required');
         }
 
-        const existing = db.getUserByEmail(email);
+        const existing = await db.getUserByEmail(email);
         if (existing) {
           return sendError(res, 409, 'An account with this email already exists.');
         }
@@ -413,7 +539,7 @@ export default async function handler(req, res) {
           createdAt: new Date().toISOString()
         };
 
-        db.addUser(newUser);
+        await db.addUser(newUser);
         if (allowedStatus === 'approved') {
           await sendAccountApprovedEmail(newUser, baseUrl);
         } else {
@@ -440,10 +566,10 @@ export default async function handler(req, res) {
       if (pathname.match(/^\/api\/admin\/customers\/([^/]+)\/approve$/) && method === 'POST') {
         if (!user || user.role !== 'admin') return sendError(res, 403, 'Admin access required');
         const customerId = pathname.split('/')[4];
-        const target = db.getUserById(customerId);
+        const target = await db.getUserById(customerId);
         if (!target) return sendError(res, 404, 'Customer not found');
 
-        const updated = db.updateUser(customerId, {
+        const updated = await db.updateUser(customerId, {
           status: 'approved',
           verifiedAt: new Date().toISOString(),
           rejectionReason: null
@@ -465,10 +591,10 @@ export default async function handler(req, res) {
         const body = await parseBody(req);
         const reason = body.reason || 'Account details failed verification.';
 
-        const target = db.getUserById(customerId);
+        const target = await db.getUserById(customerId);
         if (!target) return sendError(res, 404, 'Customer not found');
 
-        const updated = db.updateUser(customerId, { status: 'rejected', rejectionReason: reason });
+        const updated = await db.updateUser(customerId, { status: 'rejected', rejectionReason: reason });
         await sendAccountRejectedEmail(updated, reason);
 
         return sendJson(res, 200, { success: true, message: 'Customer rejected.', customer: updated });
@@ -478,11 +604,11 @@ export default async function handler(req, res) {
       if (pathname.match(/^\/api\/admin\/customers\/([^/]+)\/send-verification-email$/) && method === 'POST') {
         if (!user || user.role !== 'admin') return sendError(res, 403, 'Admin access required');
         const customerId = pathname.split('/')[4];
-        const target = db.getUserById(customerId);
+        const target = await db.getUserById(customerId);
         if (!target) return sendError(res, 404, 'Customer not found');
 
         const token = target.verificationToken || `tok_${crypto.randomBytes(24).toString('hex')}`;
-        db.updateUser(customerId, { verificationToken: token });
+        await db.updateUser(customerId, { verificationToken: token });
 
         const emailRecord = await sendVerificationTokenLinkEmail(target, token, baseUrl);
         return sendJson(res, 200, { success: true, message: `Verification email sent.`, emailSent: emailRecord });
@@ -495,13 +621,13 @@ export default async function handler(req, res) {
         if (customerId === user.id || customerId === 'usr_admin') {
           return sendError(res, 400, 'Cannot delete the active primary administrator account.');
         }
-        db.deleteUser(customerId);
+        await db.deleteUser(customerId);
         return sendJson(res, 200, { success: true, message: 'User deleted.' });
       }
 
       // PRODUCTS & CATEGORIES
       if (pathname === '/api/products' && method === 'GET') {
-        let prods = [...db.getProducts()];
+        let prods = [...(await db.getProducts())];
         const category = reqUrl.searchParams.get('category');
         const search = reqUrl.searchParams.get('search');
         const sortBy = reqUrl.searchParams.get('sortBy');
@@ -607,9 +733,9 @@ export default async function handler(req, res) {
 
       if (pathname.match(/^\/api\/products\/([^/]+)$/) && method === 'GET') {
         const prodId = pathname.split('/')[3];
-        const prod = db.getProductById(prodId);
+        const prod = await db.getProductById(prodId);
         if (!prod) return sendError(res, 404, 'Product not found');
-        return sendJson(res, 200, { product: prod, reviews: db.getReviews(prodId) });
+        return sendJson(res, 200, { product: prod, reviews: await db.getReviews(prodId) });
       }
 
       if (pathname === '/api/admin/products' && method === 'POST') {
@@ -623,7 +749,7 @@ export default async function handler(req, res) {
           return sendError(res, 400, 'Valid product price is required');
         }
         const stock = parseInt(body.stock, 10);
-        const cat = db.getCategoryById(body.categoryId);
+        const cat = await db.getCategoryById(body.categoryId);
         const specs = Array.isArray(body.specs)
           ? body.specs
           : (typeof body.specs === 'string'
@@ -644,14 +770,14 @@ export default async function handler(req, res) {
           specs,
           createdAt: new Date().toISOString()
         };
-        db.addProduct(newProduct);
+        await db.addProduct(newProduct);
         return sendJson(res, 201, { success: true, product: newProduct });
       }
 
       if (pathname.match(/^\/api\/admin\/products\/([^/]+)$/) && (method === 'PUT' || method === 'PATCH')) {
         if (!user || user.role !== 'admin') return sendError(res, 403, 'Admin access required');
         const prodId = pathname.split('/')[4];
-        const existing = db.getProductById(prodId);
+        const existing = await db.getProductById(prodId);
         if (!existing) return sendError(res, 404, 'Product not found');
 
         const body = await parseBody(req);
@@ -663,7 +789,7 @@ export default async function handler(req, res) {
           updates.name = cleanName;
         }
         if (body.categoryId !== undefined) {
-          const cat = db.getCategoryById(body.categoryId);
+          const cat = await db.getCategoryById(body.categoryId);
           updates.categoryId = body.categoryId;
           updates.categoryName = cat ? cat.name : (body.categoryName || existing.categoryName || 'General');
         }
@@ -690,7 +816,7 @@ export default async function handler(req, res) {
             : String(body.specs).split(',').map(s => s.trim()).filter(Boolean);
         }
 
-        const updated = db.updateProduct(prodId, updates);
+        const updated = await db.updateProduct(prodId, updates);
         return sendJson(res, 200, {
           success: true,
           message: `Product "${updated.name}" updated successfully.`,
@@ -700,13 +826,12 @@ export default async function handler(req, res) {
 
       if (pathname.match(/^\/api\/admin\/products\/([^/]+)$/) && method === 'DELETE') {
         if (!user || user.role !== 'admin') return sendError(res, 403, 'Admin access required');
-        db.deleteProduct(pathname.split('/')[4]);
+        await db.deleteProduct(pathname.split('/')[4]);
         return sendJson(res, 200, { success: true });
       }
 
       if (pathname === '/api/categories' && method === 'GET') {
-        const cats = db.getCategories();
-        const prods = db.getProducts();
+        const [cats, prods] = await Promise.all([db.getCategories(), db.getProducts()]);
         return sendJson(res, 200, {
           categories: cats.map(c => ({ ...c, itemCount: prods.filter(p => p.categoryId === c.id).length }))
         });
@@ -720,14 +845,14 @@ export default async function handler(req, res) {
           name: body.name.trim(),
           description: body.description || ''
         };
-        db.addCategory(newCat);
+        await db.addCategory(newCat);
         return sendJson(res, 201, { success: true, category: newCat });
       }
 
       if (pathname.match(/^\/api\/admin\/categories\/([^/]+)$/) && (method === 'PUT' || method === 'PATCH')) {
         if (!user || user.role !== 'admin') return sendError(res, 403, 'Admin access required');
         const catId = pathname.split('/')[4];
-        const existing = db.getCategoryById(catId);
+        const existing = await db.getCategoryById(catId);
         if (!existing) return sendError(res, 404, 'Category not found');
 
         const body = await parseBody(req);
@@ -738,13 +863,14 @@ export default async function handler(req, res) {
         if (body.description !== undefined) {
           updates.description = String(body.description);
         }
-        const updated = db.updateCategory(catId, updates);
+        const updated = await db.updateCategory(catId, updates);
         if (updates.name) {
-          db.getProducts().forEach(p => {
-            if (p.categoryId === catId) {
-              db.updateProduct(p.id, { categoryName: updates.name });
-            }
-          });
+          const prods = await db.getProducts();
+          await Promise.all(
+            prods
+              .filter(p => p.categoryId === catId)
+              .map(p => db.updateProduct(p.id, { categoryName: updates.name }))
+          );
         }
         return sendJson(res, 200, { success: true, message: 'Category updated.', category: updated });
       }
@@ -752,7 +878,7 @@ export default async function handler(req, res) {
       if (pathname.match(/^\/api\/admin\/categories\/([^/]+)$/) && method === 'DELETE') {
         if (!user || user.role !== 'admin') return sendError(res, 403, 'Admin access required');
         const catId = pathname.split('/')[4];
-        db.deleteCategory(catId);
+        await db.deleteCategory(catId);
         return sendJson(res, 200, { success: true, message: 'Category deleted' });
       }
 
@@ -775,7 +901,7 @@ export default async function handler(req, res) {
           if (!Number.isInteger(quantity) || quantity < 1) {
             return sendError(res, 400, 'Invalid item quantity.');
           }
-          const product = db.getProductById(item.productId);
+          const product = await db.getProductById(item.productId);
           if (!product || product.stock < quantity) {
             return sendError(res, 400, `Item "${item.name || product?.name || 'Unknown'}" insufficient stock.`);
           }
@@ -825,10 +951,17 @@ export default async function handler(req, res) {
         const gatewayRef = `GW_TXN_${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
         const orderId = `ORD-${Math.floor(1000 + Math.random() * 9000)}`;
 
-        // Decrement stock
+        // Atomically decrement stock (with rollback if any concurrent order depletes stock)
+        const decremented = [];
         for (const item of items) {
-          const p = db.getProductById(item.productId);
-          db.updateProduct(item.productId, { stock: p.stock - item.quantity });
+          const updatedProd = await db.decrementProductStock(item.productId, item.quantity);
+          if (!updatedProd) {
+            for (const prev of decremented) {
+              await db.incrementProductStock(prev.productId, prev.quantity);
+            }
+            return sendError(res, 409, `Item "${item.name}" ran out of stock during checkout.`);
+          }
+          decremented.push(item);
         }
 
         const payment = {
@@ -844,7 +977,7 @@ export default async function handler(req, res) {
           status: 'success',
           createdAt: new Date().toISOString()
         };
-        db.addPayment(payment);
+        await db.addPayment(payment);
 
         const order = {
           id: orderId,
@@ -872,7 +1005,8 @@ export default async function handler(req, res) {
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
         };
-        db.addOrder(order);
+        await db.addOrder(order);
+        await db.clearCart(user.id);
 
         await sendOrderConfirmationEmail(order, baseUrl);
         return sendJson(res, 201, { success: true, order, payment });
@@ -881,7 +1015,7 @@ export default async function handler(req, res) {
       if (pathname === '/api/orders' && method === 'GET') {
         let orders = [];
         if (user) {
-          orders = user.role === 'admin' ? db.getOrders() : db.getOrdersByCustomer(user.id);
+          orders = user.role === 'admin' ? await db.getOrders() : await db.getOrdersByCustomer(user.id);
         } else {
           return sendError(res, 401, 'Please sign in to view orders');
         }
@@ -889,7 +1023,7 @@ export default async function handler(req, res) {
       }
 
       if (pathname.match(/^\/api\/orders\/([^/]+)$/) && method === 'GET') {
-        const order = db.getOrderById(pathname.split('/')[3]);
+        const order = await db.getOrderById(pathname.split('/')[3]);
         if (!order) return sendError(res, 404, 'Order not found');
         if (!user || (user.role !== 'admin' && order.customerId !== user.id)) {
           return sendError(res, 403, 'You do not have access to this order');
@@ -900,7 +1034,7 @@ export default async function handler(req, res) {
       if (pathname.match(/^\/api\/orders\/([^/]+)\/return$/) && method === 'POST') {
         if (!user) return sendError(res, 401, 'Unauthorized');
         const orderId = pathname.split('/')[3];
-        const order = db.getOrderById(orderId);
+        const order = await db.getOrderById(orderId);
         if (!order) return sendError(res, 404, 'Order not found');
         if (user.role !== 'admin' && order.customerId !== user.id) {
           return sendError(res, 403, 'You do not have access to this order');
@@ -934,7 +1068,7 @@ export default async function handler(req, res) {
           }
         ];
 
-        const updated = db.updateOrder(orderId, {
+        const updated = await db.updateOrder(orderId, {
           orderStatus: 'return_in_progress',
           returnInfo: returnRecord,
           trackingHistory: updatedHistory
@@ -955,7 +1089,7 @@ export default async function handler(req, res) {
 
       if (pathname.match(/^\/api\/orders\/([^/]+)\/cancel$/) && method === 'POST') {
         if (!user) return sendError(res, 401, 'Unauthorized');
-        const order = db.getOrderById(pathname.split('/')[3]);
+        const order = await db.getOrderById(pathname.split('/')[3]);
         if (!order) return sendError(res, 404, 'Order not found');
         if (user.role !== 'admin' && order.customerId !== user.id) {
           return sendError(res, 403, 'You do not have access to this order');
@@ -965,26 +1099,25 @@ export default async function handler(req, res) {
         }
 
         for (const item of order.items) {
-          const p = db.getProductById(item.productId);
-          if (p) db.updateProduct(item.productId, { stock: p.stock + item.quantity });
+          await db.incrementProductStock(item.productId, item.quantity);
         }
 
-        const updated = db.updateOrder(order.id, {
+        const updated = await db.updateOrder(order.id, {
           orderStatus: 'cancelled',
           paymentStatus: 'refunded',
           trackingHistory: [...order.trackingHistory, { status: 'cancelled', timestamp: new Date().toISOString(), note: 'Order cancelled. Refund issued.', location: 'System' }]
         });
-        if (order.paymentId) db.updatePayment(order.paymentId, { status: 'refunded' });
+        if (order.paymentId) await db.updatePayment(order.paymentId, { status: 'refunded' });
 
         await sendOrderCancellationEmail(updated, baseUrl);
-        return sendJson(res, 200, { success: true, message: `Order #${orderId} status updated to ${body.status}.`, order: updated });
+        return sendJson(res, 200, { success: true, message: `Order #${order.id} cancelled and refunded.`, order: updated });
       }
 
       if (pathname.match(/^\/api\/admin\/orders\/([^/]+)\/status$/) && method === 'POST') {
         if (!user || user.role !== 'admin') return sendError(res, 403, 'Admin access required');
         const orderId = pathname.split('/')[4];
         const body = await parseBody(req);
-        const order = db.getOrderById(orderId);
+        const order = await db.getOrderById(orderId);
         if (!order) return sendError(res, 404, 'Order not found');
 
         const updateData = {
@@ -994,10 +1127,10 @@ export default async function handler(req, res) {
 
         if (body.status === 'cancelled') {
           updateData.paymentStatus = 'refunded';
-          if (order.paymentId) db.updatePayment(order.paymentId, { status: 'refunded' });
+          if (order.paymentId) await db.updatePayment(order.paymentId, { status: 'refunded' });
         }
 
-        const updated = db.updateOrder(orderId, updateData);
+        const updated = await db.updateOrder(orderId, updateData);
 
         if (body.status === 'cancelled') {
           await sendOrderCancellationEmail(updated, baseUrl);
@@ -1011,17 +1144,18 @@ export default async function handler(req, res) {
       // PAYMENTS, REVIEWS, REPORTS, EMAILS
       if (pathname === '/api/admin/payments' && method === 'GET') {
         if (!user || user.role !== 'admin') return sendError(res, 403, 'Admin required');
-        return sendJson(res, 200, { payments: db.getPayments() });
+        return sendJson(res, 200, { payments: await db.getPayments() });
       }
 
       if (pathname.match(/^\/api\/admin\/payments\/([^/]+)\/refund$/) && method === 'POST') {
         if (!user || user.role !== 'admin') return sendError(res, 403, 'Admin required');
         const paymentId = pathname.split('/')[4];
-        const payment = db.getPaymentById(paymentId);
+        const payment = await db.getPaymentById(paymentId);
         if (!payment) return sendError(res, 404, 'Payment not found');
-        const updated = db.updatePayment(paymentId, { status: 'refunded' });
+        const updated = await db.updatePayment(paymentId, { status: 'refunded' });
 
-        const order = db.getOrders().find(o => o.paymentId === paymentId || o.id === updated?.orderId);
+        const allOrders = await db.getOrders();
+        const order = allOrders.find(o => o.paymentId === paymentId || o.id === updated?.orderId);
         if (order) {
           await sendRefundConfirmationEmail(order, {
             amount: updated.amount,
@@ -1034,13 +1168,13 @@ export default async function handler(req, res) {
       }
 
       if (pathname === '/api/reviews' && method === 'GET') {
-        return sendJson(res, 200, { reviews: db.getReviews(reqUrl.searchParams.get('productId')) });
+        return sendJson(res, 200, { reviews: await db.getReviews(reqUrl.searchParams.get('productId')) });
       }
 
       if (pathname === '/api/reviews' && method === 'POST') {
         if (!user) return sendError(res, 401, 'Unauthorized');
         const body = await parseBody(req);
-        if (!db.getProductById(body.productId)) {
+        if (!(await db.getProductById(body.productId))) {
           return sendError(res, 404, 'Product not found');
         }
         const rating = parseInt(body.rating, 10);
@@ -1057,22 +1191,29 @@ export default async function handler(req, res) {
           verifiedPurchase: true,
           createdAt: new Date().toISOString()
         };
-        db.addReview(review);
+        await db.addReview(review);
         return sendJson(res, 201, { success: true, review });
       }
 
       if (pathname === '/api/admin/reports' && method === 'GET') {
         if (!user || user.role !== 'admin') return sendError(res, 403, 'Admin required');
-        const orders = db.getOrders();
-        const users = db.getUsers().filter(u => u.role === 'customer');
+        const [orders, allUsers, categories, products, dbStatus] = await Promise.all([
+          db.getOrders(),
+          db.getUsers(),
+          db.getCategories(),
+          db.getProducts(),
+          db.getStatus()
+        ]);
+        const users = allUsers.filter(u => u.role === 'customer');
         const completed = orders.filter(o => o.orderStatus !== 'cancelled');
         const totalRevenue = completed.reduce((sum, o) => sum + o.totalAmount, 0);
 
+        const productMap = new Map(products.map(p => [p.id, p]));
         const categorySales = {};
-        db.getCategories().forEach(c => categorySales[c.name] = 0);
+        categories.forEach(c => categorySales[c.name] = 0);
         completed.forEach(o => {
           o.items.forEach(i => {
-            const prod = db.getProductById(i.productId);
+            const prod = productMap.get(i.productId);
             const cat = prod?.categoryName || 'General';
             categorySales[cat] = (categorySales[cat] || 0) + (i.price * i.quantity);
           });
@@ -1087,13 +1228,14 @@ export default async function handler(req, res) {
           pendingCustomers: users.filter(u => u.status === 'pending_approval').length,
           approvedCustomers: users.filter(u => u.status === 'approved').length,
           categorySales,
-          topProducts: db.getProducts().slice(0, 4).map(p => ({ ...p, revenue: p.price * 5, unitsSold: 5 }))
+          topProducts: products.slice(0, 4).map(p => ({ ...p, revenue: p.price * 5, unitsSold: 5 })),
+          databaseStatus: dbStatus
         });
       }
 
       if (pathname === '/api/emails' && method === 'GET') {
         if (!user || user.role !== 'admin') return sendError(res, 403, 'Admin access required');
-        return sendJson(res, 200, { emails: db.getEmails() });
+        return sendJson(res, 200, { emails: await db.getEmails() });
       }
 
       return sendError(res, 404, `Route not found: ${method} ${pathname}`);

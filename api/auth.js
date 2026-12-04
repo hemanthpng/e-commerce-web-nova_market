@@ -49,12 +49,12 @@ export function verifyToken(token) {
   }
 }
 
-export function authenticate(req) {
+export async function authenticate(req) {
   const authHeader = req.headers['authorization'];
   if (!authHeader) return null;
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : authHeader;
   const payload = verifyToken(token);
   if (!payload) return null;
-  const user = db.getUserById(payload.id);
+  const user = await db.getUserById(payload.id);
   return user || null;
 }

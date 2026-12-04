@@ -36,7 +36,7 @@ export async function sendEmail({ to, subject, html, type, recipientName, metada
     sentAt: new Date().toISOString()
   };
 
-  db.addEmail(emailRecord);
+  await db.addEmail(emailRecord);
   console.log(`[EMAIL DISPATCHED] To: ${to} | Type: ${type} | Subject: ${subject}`);
 
   const transporter = getTransporter();

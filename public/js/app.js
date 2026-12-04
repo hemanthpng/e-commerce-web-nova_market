@@ -251,6 +251,7 @@
         return;
       }
       state.user = data.user;
+      await loadAndMergeServerCart();
       renderAuthNav();
       checkAccountAlert();
       if (state.activeTab === 'admin' && state.user.role !== 'admin') {
@@ -895,6 +896,66 @@
 
   function saveCart() {
     localStorage.setItem('novamart_cart', JSON.stringify(state.cart));
+    if (state.token && state.user) {
+      syncCartToServer();
+    }
+  }
+
+  let cartSyncTimer = null;
+  function syncCartToServer() {
+    clearTimeout(cartSyncTimer);
+    cartSyncTimer = setTimeout(async () => {
+      if (!state.token || !state.user) return;
+      try {
+        const res = await api('/api/cart', {
+          method: 'PUT',
+          body: JSON.stringify({
+            items: state.cart.map(i => ({ productId: i.productId, quantity: i.quantity }))
+          })
+        });
+        if (res.cart && Array.isArray(res.cart.items)) {
+          state.cart = res.cart.items;
+          localStorage.setItem('novamart_cart', JSON.stringify(state.cart));
+        }
+      } catch {
+        // Keep localStorage copy if offline
+      }
+    }, 150);
+  }
+
+  async function loadAndMergeServerCart() {
+    if (!state.token || !state.user) return;
+    try {
+      const localItems = Array.isArray(state.cart) ? [...state.cart] : [];
+      const data = await api('/api/cart');
+      const serverItems = Array.isArray(data.cart?.items) ? data.cart.items : [];
+
+      if (localItems.length > 0) {
+        const mergedMap = new Map();
+        for (const item of serverItems) {
+          mergedMap.set(item.productId, { productId: item.productId, quantity: item.quantity });
+        }
+        for (const item of localItems) {
+          const prev = mergedMap.get(item.productId);
+          mergedMap.set(item.productId, {
+            productId: item.productId,
+            quantity: Math.max(prev ? prev.quantity : 0, item.quantity)
+          });
+        }
+        const saved = await api('/api/cart', {
+          method: 'PUT',
+          body: JSON.stringify({ items: Array.from(mergedMap.values()) })
+        });
+        state.cart = saved.cart?.items || [];
+      } else {
+        state.cart = serverItems;
+      }
+
+      localStorage.setItem('novamart_cart', JSON.stringify(state.cart));
+      renderCart();
+    } catch {
+      // Fallback to local cart if request fails
+    }
   }
 
   function renderCart() {
@@ -2129,6 +2190,7 @@
               <span class="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${isAdminUser ? 'bg-purple-100 text-purple-700 border border-purple-200' : 'bg-slate-100 text-slate-600'}">${escapeHtml(c.role)}</span>
             </div>
             <div class="text-xs text-slate-500 font-mono">${escapeHtml(c.email)}</div>
+            <div class="text-[10px] text-slate-400 font-mono">ID: ${escapeHtml(c.id)}</div>
             ${c.phone ? `<div class="text-[11px] text-slate-400">${escapeHtml(c.phone)}</div>` : ''}
           </td>
           <td class="px-6 py-4 text-xs text-slate-500">
@@ -2140,6 +2202,7 @@
           <td class="px-6 py-4 text-xs">
             <span class="font-bold text-slate-800">${c.orderCount} orders</span>
             <div class="text-slate-500">${formatINR(c.totalSpent)} total</div>
+            <div class="text-[11px] text-amber-700 font-semibold">${c.cartItemCount || 0} in saved cart</div>
           </td>
           <td class="px-6 py-4 text-right">
             <div class="flex items-center justify-end gap-1.5">
@@ -2909,6 +2972,7 @@
 
     showToast(`Welcome back, ${data.user.name}!`, 'success');
     window.closeModals();
+    await loadAndMergeServerCart();
     renderAuthNav();
     checkAccountAlert();
     await loadProducts();
@@ -3021,7 +3085,11 @@
   window.logout = function () {
     state.token = null;
     state.user = null;
+    state.cart = [];
+    state.appliedCoupon = null;
     localStorage.removeItem('novamart_token');
+    localStorage.removeItem('novamart_cart');
+    renderCart();
     showToast('Signed out successfully.', 'info');
     renderAuthNav();
     checkAccountAlert();

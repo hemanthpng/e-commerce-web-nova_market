@@ -19,6 +19,7 @@
     "node": ">=18.0.0"
   },
   "dependencies": {
+    "mongodb": "^7.9.1",
     "nodemailer": "^10.6.1"
   }
 }

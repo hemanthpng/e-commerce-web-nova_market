@@ -3,15 +3,35 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { MongoClient } from 'mongodb';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Detect Vercel Serverless environment
+// Load .env early so MONGODB_URI / MONGODB_DB_NAME are available when db.js initializes
+const envPath = path.join(__dirname, '..', '.env');
+if (fs.existsSync(envPath)) {
+  try {
+    const envContent = fs.readFileSync(envPath, 'utf8');
+    for (const line of envContent.split('\n')) {
+      const trimmed = line.trim();
+      if (trimmed && !trimmed.startsWith('#') && trimmed.includes('=')) {
+        const idx = trimmed.indexOf('=');
+        const key = trimmed.slice(0, idx).trim();
+        let val = trimmed.slice(idx + 1).trim();
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+          val = val.slice(1, -1);
+        }
+        if (!process.env[key]) process.env[key] = val;
+      }
+    }
+  } catch {}
+}
+
+// Detect Vercel Serverless environment (for local JSON fallback only)
 const isVercel = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 const DATA_DIR = isVercel ? path.join(os.tmpdir(), 'novamart_data') : path.join(__dirname, '..', 'data');
 const DB_FILE = path.join(DATA_DIR, 'store.json');
-const SEED_FILE = path.join(__dirname, '..', 'data', 'store.json');
 
 try {
   if (!fs.existsSync(DATA_DIR)) {
@@ -1249,39 +1269,159 @@ function getInitialData() {
         </div>`,
         sentAt: new Date(Date.now() - 2 * 86400000).toISOString()
       }
-    ]
+    ],
+    carts: []
   };
+}
+
+const DEFAULT_SETTINGS = {
+  allowPublicRegistration: true,
+  requireAdminApproval: true
+};
+
+const NO_ID = { projection: { _id: 0 } };
+
+function getMongoUri() {
+  return (process.env.MONGODB_URI || process.env.MONGO_URI || '').trim();
+}
+
+function getMongoDbName(uri) {
+  if (process.env.MONGODB_DB_NAME) return process.env.MONGODB_DB_NAME.trim();
+  try {
+    const parsed = new URL(uri);
+    const dbFromPath = parsed.pathname.replace(/^\/+/, '').split('/')[0];
+    if (dbFromPath) return dbFromPath;
+  } catch {}
+  return 'novamart';
 }
 
 class Database {
   constructor() {
     this.data = null;
-    this.init();
+    this.mongoDb = null;
+    this.initPromise = null;
+    this.mode = getMongoUri() ? 'mongodb' : 'json_fallback';
   }
 
-  init() {
+  isMongo() {
+    return Boolean(getMongoUri());
+  }
+
+  async ensureReady() {
+    if (this.isMongo()) {
+      if (this.mongoDb) return this.mongoDb;
+      if (!this.initPromise) {
+        this.initPromise = this._initMongo().catch(err => {
+          this.initPromise = null;
+          throw err;
+        });
+      }
+      return this.initPromise;
+    }
+
+    if (!this.data) {
+      this._initJson();
+    }
+    return null;
+  }
+
+  async _initMongo() {
+    const uri = getMongoUri();
+    const dbName = getMongoDbName(uri);
+
+    if (!globalThis.__novamartMongoState) {
+      globalThis.__novamartMongoState = { client: null, promise: null, seeded: false };
+    }
+
+    const cache = globalThis.__novamartMongoState;
+    if (!cache.promise) {
+      const client = new MongoClient(uri, {
+        serverSelectionTimeoutMS: 8000,
+        maxPoolSize: 10
+      });
+      cache.client = client;
+      cache.promise = client.connect().then(() => client.db(dbName));
+    }
+
+    const mdb = await cache.promise;
+    this.mongoDb = mdb;
+    this.mode = 'mongodb';
+
+    if (!cache.seeded) {
+      await this._ensureIndexesAndSeed(mdb);
+      cache.seeded = true;
+    }
+
+    return mdb;
+  }
+
+  async _ensureIndexesAndSeed(mdb) {
+    await Promise.all([
+      mdb.collection('users').createIndex({ id: 1 }, { unique: true }),
+      mdb.collection('users').createIndex({ email: 1 }, { unique: true }),
+      mdb.collection('categories').createIndex({ id: 1 }, { unique: true }),
+      mdb.collection('products').createIndex({ id: 1 }, { unique: true }),
+      mdb.collection('products').createIndex({ categoryId: 1 }),
+      mdb.collection('carts').createIndex({ userId: 1 }, { unique: true }),
+      mdb.collection('orders').createIndex({ id: 1 }, { unique: true }),
+      mdb.collection('orders').createIndex({ customerId: 1 }),
+      mdb.collection('payments').createIndex({ id: 1 }, { unique: true }),
+      mdb.collection('reviews').createIndex({ id: 1 }, { unique: true }),
+      mdb.collection('reviews').createIndex({ productId: 1 }),
+      mdb.collection('emails').createIndex({ id: 1 }, { unique: true }),
+      mdb.collection('settings').createIndex({ key: 1 }, { unique: true })
+    ]);
+
+    const userCount = await mdb.collection('users').countDocuments();
+    const prodCount = await mdb.collection('products').countDocuments();
+
+    if (userCount === 0 && prodCount === 0) {
+      const seed = getInitialData();
+      if (seed.users.length) await mdb.collection('users').insertMany(seed.users);
+      if (seed.categories.length) await mdb.collection('categories').insertMany(seed.categories);
+      if (seed.products.length) await mdb.collection('products').insertMany(seed.products);
+      if (seed.orders.length) await mdb.collection('orders').insertMany(seed.orders);
+      if (seed.payments.length) await mdb.collection('payments').insertMany(seed.payments);
+      if (seed.reviews.length) await mdb.collection('reviews').insertMany(seed.reviews);
+      if (seed.emails.length) await mdb.collection('emails').insertMany(seed.emails);
+      await mdb.collection('settings').updateOne(
+        { key: 'store_settings' },
+        { $setOnInsert: { key: 'store_settings', ...seed.settings } },
+        { upsert: true }
+      );
+    } else {
+      await mdb.collection('settings').updateOne(
+        { key: 'store_settings' },
+        { $setOnInsert: { key: 'store_settings', ...DEFAULT_SETTINGS } },
+        { upsert: true }
+      );
+    }
+  }
+
+  _initJson() {
+    this.mode = 'json_fallback';
     try {
       if (fs.existsSync(DB_FILE)) {
         const raw = fs.readFileSync(DB_FILE, 'utf-8');
         this.data = JSON.parse(raw);
         if (!this.data.settings) {
-          this.data.settings = {
-            allowPublicRegistration: true,
-            requireAdminApproval: true
-          };
-          this.save();
+          this.data.settings = { ...DEFAULT_SETTINGS };
         }
+        if (!Array.isArray(this.data.carts)) {
+          this.data.carts = [];
+        }
+        this._saveJson();
       } else {
         this.data = getInitialData();
-        this.save();
+        this._saveJson();
       }
     } catch {
       this.data = getInitialData();
-      this.save();
+      this._saveJson();
     }
   }
 
-  save() {
+  _saveJson() {
     try {
       fs.writeFileSync(DB_FILE, JSON.stringify(this.data, null, 2), 'utf-8');
     } catch {
@@ -1289,143 +1429,469 @@ class Database {
     }
   }
 
+  async getStatus() {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      const [users, categories, products, carts, orders, payments, reviews, emails] = await Promise.all([
+        mdb.collection('users').countDocuments(),
+        mdb.collection('categories').countDocuments(),
+        mdb.collection('products').countDocuments(),
+        mdb.collection('carts').countDocuments(),
+        mdb.collection('orders').countDocuments(),
+        mdb.collection('payments').countDocuments(),
+        mdb.collection('reviews').countDocuments(),
+        mdb.collection('emails').countDocuments()
+      ]);
+      return {
+        mode: 'mongodb',
+        connected: true,
+        database: mdb.databaseName,
+        collections: { users, categories, products, carts, orders, payments, reviews, emails }
+      };
+    }
+    return {
+      mode: 'json_fallback',
+      connected: true,
+      database: DB_FILE,
+      collections: {
+        users: this.data.users.length,
+        categories: this.data.categories.length,
+        products: this.data.products.length,
+        carts: (this.data.carts || []).length,
+        orders: this.data.orders.length,
+        payments: this.data.payments.length,
+        reviews: this.data.reviews.length,
+        emails: this.data.emails.length
+      }
+    };
+  }
+
   // Users
-  getUsers() { return this.data.users; }
-  getUserById(id) { return this.data.users.find(u => u.id === id); }
-  getUserByEmail(email) { return this.data.users.find(u => u.email.toLowerCase() === email.toLowerCase()); }
-  getUserByToken(token) { return this.data.users.find(u => u.verificationToken === token); }
-  
-  addUser(user) {
+  async getUsers() {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('users').find({}, NO_ID).sort({ createdAt: -1 }).toArray();
+    return this.data.users;
+  }
+
+  async getUserById(id) {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('users').findOne({ id }, NO_ID);
+    return this.data.users.find(u => u.id === id) || null;
+  }
+
+  async getUserByEmail(email) {
+    const clean = String(email || '').trim().toLowerCase();
+    if (!clean) return null;
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      const exact = await mdb.collection('users').findOne({ email: clean }, NO_ID);
+      if (exact) return exact;
+      const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return mdb.collection('users').findOne({ email: { $regex: `^${escaped}$`, $options: 'i' } }, NO_ID);
+    }
+    return this.data.users.find(u => u.email.toLowerCase() === clean) || null;
+  }
+
+  async getUserByToken(token) {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('users').findOne({ verificationToken: token }, NO_ID);
+    return this.data.users.find(u => u.verificationToken === token) || null;
+  }
+
+  async addUser(user) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      await mdb.collection('users').insertOne({ ...user });
+      return user;
+    }
     this.data.users.push(user);
-    this.save();
+    this._saveJson();
     return user;
   }
 
-  updateUser(id, updates) {
+  async updateUser(id, updates) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      const res = await mdb.collection('users').findOneAndUpdate(
+        { id },
+        { $set: updates },
+        { returnDocument: 'after', projection: { _id: 0 } }
+      );
+      return res;
+    }
     const index = this.data.users.findIndex(u => u.id === id);
     if (index === -1) return null;
     this.data.users[index] = { ...this.data.users[index], ...updates };
-    this.save();
+    this._saveJson();
     return this.data.users[index];
   }
 
-  deleteUser(id) {
+  async deleteUser(id) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      await Promise.all([
+        mdb.collection('users').deleteOne({ id }),
+        mdb.collection('carts').deleteOne({ userId: id })
+      ]);
+      return;
+    }
     this.data.users = this.data.users.filter(u => u.id !== id);
-    this.save();
+    this.data.carts = (this.data.carts || []).filter(c => c.userId !== id);
+    this._saveJson();
   }
 
   // Categories
-  getCategories() { return this.data.categories; }
-  getCategoryById(id) { return this.data.categories.find(c => c.id === id); }
-  addCategory(cat) {
+  async getCategories() {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('categories').find({}, NO_ID).toArray();
+    return this.data.categories;
+  }
+
+  async getCategoryById(id) {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('categories').findOne({ id }, NO_ID);
+    return this.data.categories.find(c => c.id === id) || null;
+  }
+
+  async addCategory(cat) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      await mdb.collection('categories').insertOne({ ...cat });
+      return cat;
+    }
     this.data.categories.push(cat);
-    this.save();
+    this._saveJson();
     return cat;
   }
-  updateCategory(id, updates) {
+
+  async updateCategory(id, updates) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      return mdb.collection('categories').findOneAndUpdate(
+        { id },
+        { $set: updates },
+        { returnDocument: 'after', projection: { _id: 0 } }
+      );
+    }
     const index = this.data.categories.findIndex(c => c.id === id);
     if (index === -1) return null;
     this.data.categories[index] = { ...this.data.categories[index], ...updates };
-    this.save();
+    this._saveJson();
     return this.data.categories[index];
   }
-  deleteCategory(id) {
+
+  async deleteCategory(id) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      await mdb.collection('categories').deleteOne({ id });
+      return;
+    }
     this.data.categories = this.data.categories.filter(c => c.id !== id);
-    this.save();
+    this._saveJson();
   }
 
   // Products
-  getProducts() { return this.data.products; }
-  getProductById(id) { return this.data.products.find(p => p.id === id); }
-  addProduct(prod) {
+  async getProducts() {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('products').find({}, NO_ID).sort({ createdAt: -1, _id: 1 }).toArray();
+    return this.data.products;
+  }
+
+  async getProductById(id) {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('products').findOne({ id }, NO_ID);
+    return this.data.products.find(p => p.id === id) || null;
+  }
+
+  async addProduct(prod) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      await mdb.collection('products').insertOne({ ...prod });
+      return prod;
+    }
     this.data.products.unshift(prod);
-    this.save();
+    this._saveJson();
     return prod;
   }
-  updateProduct(id, updates) {
+
+  async updateProduct(id, updates) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      return mdb.collection('products').findOneAndUpdate(
+        { id },
+        { $set: updates },
+        { returnDocument: 'after', projection: { _id: 0 } }
+      );
+    }
     const index = this.data.products.findIndex(p => p.id === id);
     if (index === -1) return null;
     this.data.products[index] = { ...this.data.products[index], ...updates };
-    this.save();
+    this._saveJson();
     return this.data.products[index];
   }
-  deleteProduct(id) {
+
+  async decrementProductStock(id, quantity) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      return mdb.collection('products').findOneAndUpdate(
+        { id, stock: { $gte: quantity } },
+        { $inc: { stock: -quantity }, $set: { updatedAt: new Date().toISOString() } },
+        { returnDocument: 'after', projection: { _id: 0 } }
+      );
+    }
+    const prod = this.data.products.find(p => p.id === id);
+    if (!prod || prod.stock < quantity) return null;
+    prod.stock -= quantity;
+    prod.updatedAt = new Date().toISOString();
+    this._saveJson();
+    return prod;
+  }
+
+  async incrementProductStock(id, quantity) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      return mdb.collection('products').findOneAndUpdate(
+        { id },
+        { $inc: { stock: quantity }, $set: { updatedAt: new Date().toISOString() } },
+        { returnDocument: 'after', projection: { _id: 0 } }
+      );
+    }
+    const prod = this.data.products.find(p => p.id === id);
+    if (!prod) return null;
+    prod.stock += quantity;
+    prod.updatedAt = new Date().toISOString();
+    this._saveJson();
+    return prod;
+  }
+
+  async deleteProduct(id) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      await Promise.all([
+        mdb.collection('products').deleteOne({ id }),
+        mdb.collection('reviews').deleteMany({ productId: id }),
+        mdb.collection('carts').updateMany({}, { $pull: { items: { productId: id } } })
+      ]);
+      return;
+    }
     this.data.products = this.data.products.filter(p => p.id !== id);
     this.data.reviews = (this.data.reviews || []).filter(r => r.productId !== id);
-    this.save();
+    (this.data.carts || []).forEach(c => {
+      c.items = (c.items || []).filter(i => i.productId !== id);
+    });
+    this._saveJson();
+  }
+
+  // Shopping Carts (persisted per customer in MongoDB `carts` collection)
+  async getCart(userId) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      const cart = await mdb.collection('carts').findOne({ userId }, NO_ID);
+      return cart || { userId, items: [], updatedAt: null };
+    }
+    const cart = (this.data.carts || []).find(c => c.userId === userId);
+    return cart || { userId, items: [], updatedAt: null };
+  }
+
+  async saveCart(userId, items) {
+    const updatedAt = new Date().toISOString();
+    const doc = { userId, items, updatedAt };
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      await mdb.collection('carts').updateOne(
+        { userId },
+        { $set: doc },
+        { upsert: true }
+      );
+      return doc;
+    }
+    if (!Array.isArray(this.data.carts)) this.data.carts = [];
+    const index = this.data.carts.findIndex(c => c.userId === userId);
+    if (index === -1) {
+      this.data.carts.push(doc);
+    } else {
+      this.data.carts[index] = doc;
+    }
+    this._saveJson();
+    return doc;
+  }
+
+  async clearCart(userId) {
+    return this.saveCart(userId, []);
+  }
+
+  async getAllCarts() {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('carts').find({}, NO_ID).sort({ updatedAt: -1 }).toArray();
+    return this.data.carts || [];
   }
 
   // Orders
-  getOrders() { return this.data.orders; }
-  getOrderById(id) { return this.data.orders.find(o => o.id === id); }
-  getOrdersByCustomer(customerId) { return this.data.orders.filter(o => o.customerId === customerId); }
-  addOrder(order) {
+  async getOrders() {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('orders').find({}, NO_ID).sort({ createdAt: -1 }).toArray();
+    return this.data.orders;
+  }
+
+  async getOrderById(id) {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('orders').findOne({ id }, NO_ID);
+    return this.data.orders.find(o => o.id === id) || null;
+  }
+
+  async getOrdersByCustomer(customerId) {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('orders').find({ customerId }, NO_ID).sort({ createdAt: -1 }).toArray();
+    return this.data.orders.filter(o => o.customerId === customerId);
+  }
+
+  async addOrder(order) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      await mdb.collection('orders').insertOne({ ...order });
+      return order;
+    }
     this.data.orders.unshift(order);
-    this.save();
+    this._saveJson();
     return order;
   }
-  updateOrder(id, updates) {
+
+  async updateOrder(id, updates) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      return mdb.collection('orders').findOneAndUpdate(
+        { id },
+        { $set: { ...updates, updatedAt: new Date().toISOString() } },
+        { returnDocument: 'after', projection: { _id: 0 } }
+      );
+    }
     const index = this.data.orders.findIndex(o => o.id === id);
     if (index === -1) return null;
-    this.data.orders[index] = { ...this.data.orders[index], ...updates };
-    this.save();
+    this.data.orders[index] = { ...this.data.orders[index], ...updates, updatedAt: new Date().toISOString() };
+    this._saveJson();
     return this.data.orders[index];
   }
 
   // Payments
-  getPayments() { return this.data.payments; }
-  getPaymentById(id) { return this.data.payments.find(p => p.id === id); }
-  addPayment(payment) {
+  async getPayments() {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('payments').find({}, NO_ID).sort({ createdAt: -1 }).toArray();
+    return this.data.payments;
+  }
+
+  async getPaymentById(id) {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('payments').findOne({ id }, NO_ID);
+    return this.data.payments.find(p => p.id === id) || null;
+  }
+
+  async addPayment(payment) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      await mdb.collection('payments').insertOne({ ...payment });
+      return payment;
+    }
     this.data.payments.unshift(payment);
-    this.save();
+    this._saveJson();
     return payment;
   }
-  updatePayment(id, updates) {
+
+  async updatePayment(id, updates) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      return mdb.collection('payments').findOneAndUpdate(
+        { id },
+        { $set: updates },
+        { returnDocument: 'after', projection: { _id: 0 } }
+      );
+    }
     const index = this.data.payments.findIndex(p => p.id === id);
     if (index === -1) return null;
     this.data.payments[index] = { ...this.data.payments[index], ...updates };
-    this.save();
+    this._saveJson();
     return this.data.payments[index];
   }
 
   // Reviews
-  getReviews(productId) {
+  async getReviews(productId) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      const filter = productId ? { productId } : {};
+      return mdb.collection('reviews').find(filter, NO_ID).sort({ createdAt: -1 }).toArray();
+    }
     if (!productId) return this.data.reviews;
     return this.data.reviews.filter(r => r.productId === productId);
   }
-  addReview(review) {
+
+  async addReview(review) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      await mdb.collection('reviews').insertOne({ ...review });
+      const prodReviews = await mdb.collection('reviews').find({ productId: review.productId }, NO_ID).toArray();
+      const avg = prodReviews.reduce((sum, r) => sum + r.rating, 0) / prodReviews.length;
+      await this.updateProduct(review.productId, {
+        rating: parseFloat(avg.toFixed(1)),
+        reviewCount: prodReviews.length
+      });
+      return review;
+    }
     this.data.reviews.unshift(review);
     const prodReviews = this.data.reviews.filter(r => r.productId === review.productId);
     const avg = prodReviews.reduce((sum, r) => sum + r.rating, 0) / prodReviews.length;
-    this.updateProduct(review.productId, {
+    await this.updateProduct(review.productId, {
       rating: parseFloat(avg.toFixed(1)),
       reviewCount: prodReviews.length
     });
-    this.save();
+    this._saveJson();
     return review;
   }
 
   // Emails
-  getEmails() { return this.data.emails; }
-  addEmail(email) {
+  async getEmails() {
+    const mdb = await this.ensureReady();
+    if (mdb) return mdb.collection('emails').find({}, NO_ID).sort({ sentAt: -1 }).toArray();
+    return this.data.emails;
+  }
+
+  async addEmail(email) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      await mdb.collection('emails').insertOne({ ...email });
+      return email;
+    }
     this.data.emails.unshift(email);
-    this.save();
+    this._saveJson();
     return email;
   }
 
   // Store Settings
-  getSettings() {
+  async getSettings() {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      const doc = await mdb.collection('settings').findOne({ key: 'store_settings' }, NO_ID);
+      if (!doc) return { ...DEFAULT_SETTINGS };
+      const { key, ...rest } = doc;
+      return { ...DEFAULT_SETTINGS, ...rest };
+    }
     if (!this.data.settings) {
-      this.data.settings = {
-        allowPublicRegistration: true,
-        requireAdminApproval: true
-      };
+      this.data.settings = { ...DEFAULT_SETTINGS };
     }
     return this.data.settings;
   }
-  updateSettings(updates) {
+
+  async updateSettings(updates) {
+    const mdb = await this.ensureReady();
+    if (mdb) {
+      const updated = await mdb.collection('settings').findOneAndUpdate(
+        { key: 'store_settings' },
+        { $set: { ...updates, updatedAt: new Date().toISOString() }, $setOnInsert: { key: 'store_settings' } },
+        { upsert: true, returnDocument: 'after', projection: { _id: 0 } }
+      );
+      const { key, ...rest } = updated;
+      return rest;
+    }
     this.data.settings = { ...this.getSettings(), ...updates };
-    this.save();
+    this._saveJson();
     return this.data.settings;
   }
 }
